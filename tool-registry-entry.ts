@@ -37,7 +37,7 @@ import { openai } from "@ai-sdk/openai";
 import { shellifyTool } from "@shellifyai/shell-tool";
 
 const { text } = await generateText({
-  model: openai("gpt-4.1"),
+    model: openai("gpt-5.1"),
   prompt: "Create a file called report.txt with today's date and list the directory contents.",
   tools: {
     shell: shellifyTool({

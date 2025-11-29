@@ -1,57 +1,59 @@
-export type AdapterType = "local_shell" | "openai_codex" | "claude_agent" | "custom";
+/**
+ * ShellifyAI Client
+ *
+ * Low-level client for the ShellifyAI execution API.
+ * Use this for direct API access without Vercel AI SDK integration.
+ */
 
-export type ShellifyEvent = Record<string, unknown> & {
-  type?: string;
-  data?: Record<string, unknown>;
-  stream?: string;
-  status?: string;
-  url?: string;
-  filename?: string;
+import {
+  AdapterType,
+  ApiVersion,
+  Artifact,
+  DEFAULT_API_VERSION,
+  ExecuteOptions,
+  ShellifyClientConfig,
+  ShellifyEvent,
+  ShellifyResult,
+  ShellifySummary,
+} from "./types";
+
+// Re-export types for backwards compatibility
+export type {
+  AdapterType,
+  ApiVersion,
+  Artifact,
+  ExecuteOptions,
+  ShellifyClientConfig,
+  ShellifyEvent,
+  ShellifyResult,
+  ShellifySummary,
 };
+export { DEFAULT_API_VERSION };
 
-export type Artifact = {
-  url?: string;
-  filename?: string;
-  contentType?: string;
-};
+/**
+ * Default base URL for ShellifyAI API
+ */
+const DEFAULT_BASE_URL = "https://shellifyai.com";
 
-export interface ShellifySummary {
-  stdout: string;
-  stderr: string;
-  exitCode?: number;
-  status?: string;
-  sessionId?: string;
-  artifacts: Artifact[];
-}
-
-export interface ShellifyResult {
-  requestId: string;
-  adapter: string;
-  events: ShellifyEvent[];
-  summary: ShellifySummary;
-}
-
-export interface ShellifyClientConfig {
-  apiKey: string;
-  baseUrl?: string;
-  adapterType?: AdapterType;
-  adapterConfigId?: string;
-  fetchImpl?: typeof fetch;
-}
-
-export interface ExecuteOptions {
-  adapterType?: AdapterType;
-  adapterConfigId?: string;
-  tool?: string;
-  payload?: Record<string, unknown>;
-  sandboxId?: string;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}
-
+/**
+ * ShellifyAI API client for executing commands in sandboxed environments.
+ *
+ * @example
+ * ```typescript
+ * const client = new ShellifyClient({
+ *   apiKey: process.env.SHELLIFYAI_API_KEY!,
+ * });
+ *
+ * const result = await client.execute({
+ *   payload: { command: "echo hello" },
+ * });
+ * console.log(result.summary.stdout);
+ * ```
+ */
 export class ShellifyClient {
   private readonly apiKey: string;
   private readonly baseUrl: string;
+  private readonly apiVersion: ApiVersion;
   private readonly adapterType?: AdapterType;
   private readonly adapterConfigId?: string;
   private readonly fetchImpl: typeof fetch;
@@ -61,15 +63,22 @@ export class ShellifyClient {
       throw new Error("ShellifyClient requires an API key");
     }
     this.apiKey = config.apiKey;
-    this.baseUrl = (config.baseUrl || "https://shellifyai.com").replace(/\/+$/, "");
+    this.baseUrl = (config.baseUrl || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    this.apiVersion = config.apiVersion || DEFAULT_API_VERSION;
     this.adapterType = config.adapterType;
     this.adapterConfigId = config.adapterConfigId;
     this.fetchImpl = config.fetchImpl || fetch;
   }
 
-  async execute(options: ExecuteOptions): Promise<ShellifyResult> {
+  /**
+   * Execute a command and return the complete result.
+   *
+   * @param options - Execution options including payload
+   * @returns Promise resolving to execution result with summary
+   */
+  async execute(options: ExecuteOptions = {}): Promise<ShellifyResult> {
     const body = this.buildPayload(options);
-    const response = await this.fetchImpl(new URL("/v1/execute", this.baseUrl), {
+    const response = await this.fetchImpl(this.buildUrl(), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -89,9 +98,24 @@ export class ShellifyClient {
     };
   }
 
-  async *stream(options: ExecuteOptions): AsyncGenerator<ShellifyEvent, void, void> {
+  /**
+   * Execute a command and stream events as they arrive.
+   *
+   * @param options - Execution options including payload
+   * @yields ShellifyEvent objects as they arrive from the server
+   *
+   * @example
+   * ```typescript
+   * for await (const event of client.stream({ payload: { command: "ls -la" } })) {
+   *   if (event.type === "log") {
+   *     console.log(event.data);
+   *   }
+   * }
+   * ```
+   */
+  async *stream(options: ExecuteOptions = {}): AsyncGenerator<ShellifyEvent, void, void> {
     const body = this.buildPayload(options);
-    const response = await this.fetchImpl(new URL("/v1/execute", this.baseUrl), {
+    const response = await this.fetchImpl(this.buildUrl(), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -115,24 +139,68 @@ export class ShellifyClient {
     const decoder = new TextDecoder();
     let buffer = "";
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() ?? "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        yield parseEvent(trimmed);
-      }
-    }
+    try {
+      while (true) {
+        // Check if request was aborted
+        if (options.signal?.aborted) {
+          yield { type: "error", error: "Request aborted" };
+          break;
+        }
 
-    if (buffer.trim()) {
-      yield parseEvent(buffer.trim());
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const event = parseEvent(trimmed);
+          yield event;
+          // If we received an error event, continue streaming but mark it
+          if (event.type === "error") {
+            // Don't break - let the stream continue to get any remaining events
+          }
+        }
+      }
+
+      // Process any remaining data in the buffer
+      if (buffer.trim()) {
+        yield parseEvent(buffer.trim());
+      }
+    } catch (error) {
+      // Handle stream errors gracefully
+      if (error instanceof Error) {
+        if (error.name === "AbortError") {
+          yield { type: "error", error: "Request aborted" };
+        } else {
+          yield { type: "error", error: `Stream error: ${error.message}` };
+        }
+      } else {
+        yield { type: "error", error: `Stream error: ${String(error)}` };
+      }
+    } finally {
+      // Always release the reader lock
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore errors during cleanup
+      }
     }
   }
 
+  /**
+   * Build the API endpoint URL based on version.
+   */
+  private buildUrl(): URL {
+    return new URL(`/${this.apiVersion}/execute`, this.baseUrl);
+  }
+
+  /**
+   * Build the request payload from options.
+   */
   private buildPayload(options: ExecuteOptions): Record<string, unknown> {
     const payload = options.payload ?? {};
     const adapterType = options.adapterType || this.adapterType || "local_shell";
@@ -148,6 +216,9 @@ export class ShellifyClient {
     };
   }
 
+  /**
+   * Parse JSON response with error handling.
+   */
   private async parseJson(response: Response): Promise<any> {
     if (!response.ok) {
       const detail = await this.extractErrorDetail(response);
@@ -161,6 +232,9 @@ export class ShellifyClient {
     }
   }
 
+  /**
+   * Extract error details from response body.
+   */
   private async extractErrorDetail(response: Response): Promise<string> {
     const text = await response.text().catch(() => "");
     if (!text) return "";
@@ -176,6 +250,9 @@ export class ShellifyClient {
   }
 }
 
+/**
+ * Parse a single JSON line into an event object.
+ */
 function parseEvent(line: string): ShellifyEvent {
   try {
     return JSON.parse(line);
@@ -184,6 +261,12 @@ function parseEvent(line: string): ShellifyEvent {
   }
 }
 
+/**
+ * Summarize a list of events into a result summary.
+ *
+ * This function is exported for advanced use cases where you need to
+ * manually process events.
+ */
 export function summarizeEvents(events: ShellifyEvent[]): ShellifySummary {
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -193,14 +276,14 @@ export function summarizeEvents(events: ShellifyEvent[]): ShellifySummary {
   let sessionId: string | undefined;
 
   for (const event of events) {
-    const data = (event.data || {}) as Record<string, unknown>;
+    const data = (event as any).data || {};
     if (event.type === "log") {
-      const value = typeof event.data === "string" ? event.data : (data as any)?.data;
+      const value = typeof data === "string" ? data : data?.data;
       const streamName =
-        typeof event.stream === "string"
-          ? event.stream
-          : typeof (data as any).stream === "string"
-            ? (data as any).stream
+        typeof (event as any).stream === "string"
+          ? (event as any).stream
+          : typeof data.stream === "string"
+            ? data.stream
             : undefined;
       if (typeof value === "string") {
         if (streamName === "stderr") {
@@ -211,17 +294,17 @@ export function summarizeEvents(events: ShellifyEvent[]): ShellifySummary {
       }
     } else if (event.type === "artifact") {
       artifacts.push({
-        url: (event.url as string) || (data.url as string),
-        filename: (event.filename as string) || (data.filename as string),
-        contentType: data.contentType as string,
+        url: (event as any).url || data.url,
+        filename: (event as any).filename || data.filename,
+        contentType: data.contentType,
       });
     } else if (event.type === "status") {
-      status = (event.status as string) || (data as any)?.status;
-      const code = (data as any)?.exitCode;
+      status = (event as any).status || data?.status;
+      const code = data?.exitCode;
       if (typeof code === "number") {
         exitCode = code;
       }
-      const session = (data as any)?.sessionId;
+      const session = data?.sessionId;
       if (typeof session === "string") {
         sessionId = session;
       }
